@@ -335,7 +335,7 @@ async def test_failed_load_inplace_restores_previous_adapter(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("old_adapter_listed", [True, False])
-async def test_failed_inplace_restore_keeps_tracking_only_if_engine_lists_adapter(
+async def test_failed_inplace_restore_discards_unverified_adapter(
     monkeypatch, old_adapter_listed
 ):
     handler = _make_prefill_handler()
@@ -357,6 +357,8 @@ async def test_failed_inplace_restore_keeps_tracking_only_if_engine_lists_adapte
     monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
     monkeypatch.setattr(handlers_mod, "get_lora_manager", lambda: manager)
     monkeypatch.setattr(handlers_mod, "lora_name_to_id", lambda _name: 123)
+    unregister = AsyncMock()
+    monkeypatch.setattr(handlers_mod, "unregister_model", unregister)
 
     results = [
         result
@@ -370,8 +372,11 @@ async def test_failed_inplace_restore_keeps_tracking_only_if_engine_lists_adapte
     ]
 
     assert results[-1]["status"] == "error"
-    assert ("adapterA" in handler._lora_state.loaded_loras) is old_adapter_listed
-    assert ("adapterA" in handler._engine_loaded_loras) is old_adapter_listed
+    assert "adapterA" not in handler._lora_state.loaded_loras
+    assert "adapterA" not in handler._engine_loaded_loras
+    handler.engine_client.list_loras.assert_not_awaited()
+    handler.engine_client.remove_lora.assert_awaited_once_with(123)
+    unregister.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -384,6 +389,7 @@ async def test_load_inplace_rejected_when_adapters_exceed_cpu_cache(monkeypatch)
         "adapterB": LoRAInfo(id=456, path="/cache/b"),
     }
     handler._engine_loaded_loras = {"adapterA", "adapterB"}
+    handler._resolve_lora_source_path = AsyncMock(return_value=(True, "/cache/new"))
     monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
 
     results = [

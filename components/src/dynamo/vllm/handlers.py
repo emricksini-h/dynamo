@@ -2338,9 +2338,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         message = str(error).lower()
         return "not loaded" in message or "not found" in message
 
-    async def _restore_lora(
-        self, lora_name: str, old_info: LoRAInfo, in_place: bool
-    ) -> None:
+    async def _restore_lora(self, lora_name: str, old_info: LoRAInfo) -> None:
         """Reload the previous checkpoint after a failed swap, or forget the adapter."""
         try:
             async with self._pause_lock:
@@ -2356,18 +2354,20 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 )
             self._engine_loaded_loras.add(lora_name)
             return
-        except Exception as e:
-            logger.exception(f"Rollback failed for LoRA {lora_name}: {e}")
+        except Exception:
+            logger.exception("Rollback failed for LoRA %s", lora_name)
         try:
             async with self._pause_lock:
-                # vLLM rejects most bad checkpoints before touching the old one.
-                if in_place and old_info.id in await self.engine_client.list_loras():
-                    return
                 await self.engine_client.remove_lora(old_info.id)
-        except Exception as e:
-            logger.exception(f"Failed to clear LoRA {lora_name} from the engine: {e}")
-        self._lora_state.loaded_loras.pop(lora_name, None)
-        self._engine_loaded_loras.discard(lora_name)
+        except Exception:
+            logger.exception("Failed to clear LoRA %s from the engine", lora_name)
+        finally:
+            self._lora_state.loaded_loras.pop(lora_name, None)
+            self._engine_loaded_loras.discard(lora_name)
+        try:
+            await self._unregister_lora_discovery(lora_name)
+        except Exception:
+            logger.exception("Failed to unregister LoRA %s after rollback", lora_name)
 
     def _max_cpu_loras(self) -> int:
         """Return how many adapters vLLM caches before evicting one."""
@@ -2382,6 +2382,13 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         Keeps the prefix cache: vLLM keys it by checkpoint path, and callers
         salt the KV router's cache per version.
         """
+        logger.info("Downloading LoRA adapter: %s from %s", lora_name, lora_uri)
+        path_ok, lora_path_or_error = await self._resolve_lora_source_path(lora_uri)
+        if not path_ok:
+            return {"status": "error", "message": lora_path_or_error}
+        lora_path = lora_path_or_error
+        lora_id = lora_name_to_id(lora_name)
+
         # vLLM reloads an evicted adapter from the running request's path,
         # which is still the old one: swap only if nothing can be evicted.
         async with self._lora_capacity_guard:
@@ -2397,13 +2404,6 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 }
             self._lora_state.mark_stale_path_requests(lora_name)
 
-        logger.info(f"Downloading LoRA adapter: {lora_name} from {lora_uri}")
-        path_ok, lora_path_or_error = await self._resolve_lora_source_path(lora_uri)
-        if not path_ok:
-            return {"status": "error", "message": lora_path_or_error}
-        lora_path = lora_path_or_error
-        lora_id = lora_name_to_id(lora_name)
-
         # A metadata-only prefill registration has no engine weights to replace.
         if lora_name in self._engine_loaded_loras:
             try:
@@ -2417,7 +2417,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         )
                     )
             except Exception as e:
-                await self._restore_lora(lora_name, old_info, in_place=True)
+                await self._restore_lora(lora_name, old_info)
                 return {
                     "status": "error",
                     "message": f"Failed to add LoRA '{lora_name}': {e}",
@@ -2804,9 +2804,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                                 and old_info is not None
                                 and old_engine_loaded
                             ):
-                                await self._restore_lora(
-                                    lora_name, old_info, in_place=False
-                                )
+                                await self._restore_lora(lora_name, old_info)
                             else:
                                 # For new loads that weren't hot-swap, clean up reservation
                                 if capacity_reserved:
